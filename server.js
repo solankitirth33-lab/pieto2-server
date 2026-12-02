@@ -71,7 +71,7 @@ class LRU {
 }
 
 /* ------------------------------------------------------------------ *
- * Chat quality layer (Claude) — server-side prompt engineering.
+ * Chat quality layer — server-side prompt engineering.
  * The app's own system prompt is kept untouched; we only append to it.
  * ------------------------------------------------------------------ */
 
@@ -134,98 +134,66 @@ function enhanceSystem(system, coding) {
   return (typeof system === 'string' ? system : '') + extra;
 }
 
-const RETRYABLE = new Set([408, 429, 500, 502, 503, 504, 529]);
 
-const chatLimiter = rateLimit({ windowMs: 60_000, max: Number(process.env.CHAT_RATE_PER_MIN) || 40, name: 'chat' });
-
-app.post('/chat', chatLimiter, async (req, res) => {
-  try {
-    if (!process.env.ANTHROPIC_API_KEY) {
-      return res.status(500).json({ error: 'ANTHROPIC_API_KEY is not configured on the server.' });
-    }
-
-    const body = { ...(req.body || {}) };
-    if (!Array.isArray(body.messages) || body.messages.length === 0) {
-      return res.status(400).json({ error: 'Missing messages array.' });
-    }
-
-    // Quality layer (opt-out per request with { raw: true }).
-    if (!body.raw) {
-      const coding = looksLikeCoding(body.messages);
-      body.system = enhanceSystem(body.system, coding);
-      // Code answers get cut off at small limits — give them room.
-      const floor = coding ? 4096 : 1500;
-      body.max_tokens = Math.min(Math.max(Number(body.max_tokens) || 0, floor), 8192);
-    }
-    delete body.raw;
-    if (!body.model) body.model = process.env.CLAUDE_MODEL || 'claude-sonnet-4-5';
-
-    // Retry transient upstream failures (rate limit / overloaded) with backoff.
-    // With { stream: true } the reply is passed through to the app as Server-Sent Events,
-    // so text appears while it is still being written.
-    const wantsStream = body.stream === true;
-    let response, data;
-    const maxAttempts = 3;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        response = await fetchWithTimeout(
-          'https://api.anthropic.com/v1/messages',
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-api-key': process.env.ANTHROPIC_API_KEY,
-              'anthropic-version': '2023-06-01'
-            },
-            body: JSON.stringify(body)
-          },
-          120000
-        );
-        if (wantsStream && response.ok) break; // body is read below as a stream
-        data = await response.json();
-      } catch (err) {
-        if (attempt === maxAttempts) throw err;
-        await sleep(600 * attempt);
-        continue;
-      }
-      if (response.ok || !RETRYABLE.has(response.status) || attempt === maxAttempts) break;
-      await sleep(800 * attempt);
-    }
-
-    if (wantsStream && response.ok) {
-      res.status(200);
-      res.set({
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no'
-      });
-      if (res.flushHeaders) res.flushHeaders();
-      const upstream = response.body;
-      // Stop paying for tokens if the app disconnects (user pressed Stop).
-      res.on('close', () => { try { upstream.destroy(); } catch (_) { /* ignore */ } });
-      upstream.on('error', err => {
-        try { res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { message: err.message || 'Stream interrupted.' } })}\n\n`); } catch (_) { /* ignore */ }
-        res.end();
-      });
-      upstream.pipe(res);
-      return;
-    }
-
-    res.status(response.status).json(data);
-  } catch (err) {
-    const timedOut = err && err.name === 'AbortError';
-    res.status(timedOut ? 504 : 500).json({
-      error: timedOut ? 'The AI took too long to respond. Please try again.' : (err.message || 'Chat request failed')
-    });
+// Gemini adapter. Keeps the existing app-facing Anthropic-style response
+// shape so the frontend does not need to be changed.
+function geminiSystemText(system) {
+  if (typeof system === 'string') return system;
+  if (Array.isArray(system)) {
+    return system.map(block => typeof block === 'string' ? block : (block?.text || '')).filter(Boolean).join('\n');
   }
-});
+  return '';
+}
 
+function geminiParts(content) {
+  if (typeof content === 'string') return [{ text: content }];
+  if (!Array.isArray(content)) return [{ text: String(content ?? '') }];
+
+  const parts = [];
+  for (const block of content) {
+    if (!block) continue;
+    if (block.type === 'text' && block.text) {
+      parts.push({ text: block.text });
+    } else if (block.type === 'image' && block.source?.type === 'base64' && block.source.data) {
+      parts.push({
+        inline_data: {
+          mime_type: block.source.media_type || 'image/jpeg',
+          data: block.source.data
+        }
+      });
+    }
+  }
+  return parts.length ? parts : [{ text: '' }];
+}
+
+function geminiRequestBody(body) {
+  const generationConfig = {
+    maxOutputTokens: Math.min(Math.max(Number(body.max_tokens) || 2048, 1), 8192)
+  };
+
+  if (body.temperature !== undefined) generationConfig.temperature = body.temperature;
+  if (body.top_p !== undefined) generationConfig.topP = body.top_p;
+  if (body.top_k !== undefined) generationConfig.topK = body.top_k;
+  if (Array.isArray(body.stop_sequences)) generationConfig.stopSequences = body.stop_sequences;
+
+  const request = {
+    contents: (body.messages || []).map(message => ({
+      role: message.role === 'assistant' ? 'model' : 'user',
+      parts: geminiParts(message.content)
+    })),
+    generationConfig
+  };
+
+  const system = geminiSystemText(body.system);
+  if (system) request.systemInstruction = { parts: [{ text: system }] };
+
+  return request;
+}
 /* ------------------------------------------------------------------ *
  * File generation — PDF, Word, Excel, HTML, CSV, JSON, code files…
  *   POST /generate-file
  *     { format, title?, filename?, content }          -> builds the file from your text/Markdown
- *     { format, title?, filename?, prompt }           -> Claude writes the content first, then builds it
+ *     { format, title?, filename?, prompt }           -> Gemini writes the content first, then builds it
  *   Response: { ok, filename, mime, size, base64, dataUrl, content }
  *   GET  /generate-file/formats -> list of supported formats
  * ------------------------------------------------------------------ */
@@ -252,36 +220,29 @@ app.post('/generate-file', fileLimiter, async (req, res) => {
       if (typeof prompt !== 'string' || !prompt.trim()) {
         return res.status(400).json({ ok: false, error: 'Send either content or a prompt describing the file.' });
       }
-      if (!process.env.ANTHROPIC_API_KEY) {
-        return res.status(500).json({ ok: false, error: 'ANTHROPIC_API_KEY is not configured on the server.' });
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(500).json({ ok: false, error: 'GEMINI_API_KEY is not configured on the server.' });
       }
-      let response, data;
+      const fileModel = process.env.GEMINI_CHAT_MODEL || 'gemini-2.5-flash';
+      const fileRequest = {
+        system: FILE_WRITER_SYSTEM,
+        max_tokens: 6000,
+        messages: [{
+          role: 'user',
+          content: `File type: ${String(format || 'pdf')}\n${title ? `Title: ${title}\n` : ''}Request: ${prompt.trim().slice(0, 4000)}`
+        }]
+      };
+
+      let result;
       for (let attempt = 1; attempt <= 3; attempt++) {
-        response = await fetchWithTimeout('https://api.anthropic.com/v1/messages', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': process.env.ANTHROPIC_API_KEY,
-            'anthropic-version': '2023-06-01'
-          },
-          body: JSON.stringify({
-            model: process.env.CLAUDE_MODEL || 'claude-sonnet-4-5',
-            max_tokens: 6000,
-            system: FILE_WRITER_SYSTEM,
-            messages: [{
-              role: 'user',
-              content: `File type: ${String(format || 'pdf')}\n${title ? `Title: ${title}\n` : ''}Request: ${prompt.trim().slice(0, 4000)}`
-            }]
-          })
-        }, 120000);
-        data = await response.json();
-        if (response.ok || !RETRYABLE.has(response.status)) break;
+        result = await callGemini(fileRequest, fileModel, 120000);
+        if (result.response.ok || !RETRYABLE.has(result.response.status) || attempt === 3) break;
         await sleep(800 * attempt);
       }
-      if (!response.ok) {
-        return res.status(502).json({ ok: false, error: data?.error?.message || 'Could not write the file content.' });
+      if (!result.response.ok) {
+        return res.status(502).json({ ok: false, error: result.data?.error?.message || 'Could not write the file content.' });
       }
-      content = (data.content || []).map(b => b.text || '').join('').trim();
+      content = geminiResponseText(result.data).trim();
     }
 
     const file = generateFile({ format, title, filename, content });
@@ -378,7 +339,11 @@ app.post('/vision', async (req, res) => {
     res.status(500).json({ error: err.message || 'Vision request failed' });
   }
 });
-
+function geminiResponseText(data) {
+  return (data?.candidates?.[0]?.content?.parts || [])
+    .map(part => part.text || '')
+    .join('');
+}
 /* ------------------------------------------------------------------ *
  * Voice transcription (Gemini) — unchanged behaviour
  * ------------------------------------------------------------------ */
@@ -559,8 +524,7 @@ app.post('/image-generation', imageLimiter, async (req, res) => {
       }
       if (response.status === 400) break; // bad prompt/params
     }
-
-    console.error('Pieto image generation failed:', lastStatus, lastError);
+        console.error('Pieto image generation failed:', lastStatus, lastError);
     const status = [401, 402, 403].includes(lastStatus) ? 502 : (lastStatus >= 400 ? lastStatus : 502);
     return res.status(status).json({ ok: false, error: lastError });
   } catch (err) {
@@ -579,7 +543,8 @@ app.get('/health', (req, res) => {
     service: 'Pieto server',
     version: '1.4.0',
     fileFormats: FORMATS,
-    anthropicConfigured: Boolean(process.env.ANTHROPIC_API_KEY),
+    geminiChatConfigured: Boolean(process.env.GEMINI_API_KEY),
+    chatModel: process.env.GEMINI_CHAT_MODEL || 'gemini-2.5-flash',
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     pollinationsConfigured: Boolean(process.env.POLLINATIONS_API_KEY),
     visionModel: process.env.GEMINI_VISION_MODEL || 'gemini-3.8-flash',
