@@ -71,7 +71,7 @@ class LRU {
 }
 
 /* ------------------------------------------------------------------ *
- * Chat quality layer — server-side prompt engineering.
+ * Chat quality layer (Gemini) — server-side prompt engineering.
  * The app's own system prompt is kept untouched; we only append to it.
  * ------------------------------------------------------------------ */
 
@@ -134,9 +134,7 @@ function enhanceSystem(system, coding) {
   return (typeof system === 'string' ? system : '') + extra;
 }
 
-
-// Gemini adapter. Keeps the existing app-facing Anthropic-style response
-// shape so the frontend does not need to be changed.
+// Gemini adapter. The frontend keeps receiving the same Anthropic-style JSON shape.
 function geminiSystemText(system) {
   if (typeof system === 'string') return system;
   if (Array.isArray(system)) {
@@ -170,7 +168,6 @@ function geminiRequestBody(body) {
   const generationConfig = {
     maxOutputTokens: Math.min(Math.max(Number(body.max_tokens) || 2048, 1), 8192)
   };
-
   if (body.temperature !== undefined) generationConfig.temperature = body.temperature;
   if (body.top_p !== undefined) generationConfig.topP = body.top_p;
   if (body.top_k !== undefined) generationConfig.topK = body.top_k;
@@ -178,17 +175,175 @@ function geminiRequestBody(body) {
 
   const request = {
     contents: (body.messages || []).map(message => ({
-      role: message.role === 'assistant' ? 'model' : 'user',
+      role: message.role === 'assistant' || message.role === 'model' ? 'model' : 'user',
       parts: geminiParts(message.content)
     })),
     generationConfig
   };
-
   const system = geminiSystemText(body.system);
   if (system) request.systemInstruction = { parts: [{ text: system }] };
-
   return request;
 }
+
+async function callGemini(body, model, timeoutMs = 120000, stream = false) {
+  if (!process.env.GEMINI_API_KEY) {
+    const err = new Error('GEMINI_API_KEY is not configured on the server.');
+    err.status = 500;
+    throw err;
+  }
+  const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+  const response = await fetchWithTimeout(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${action}`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': process.env.GEMINI_API_KEY
+      },
+      body: JSON.stringify(geminiRequestBody(body))
+    },
+    timeoutMs
+  );
+  if (stream) return { response, data: null };
+  let data;
+  try { data = await response.json(); }
+  catch (_) { data = {}; }
+  return { response, data };
+}
+
+function geminiResponseText(data) {
+  return (data?.candidates?.[0]?.content?.parts || [])
+    .map(part => part.text || '')
+    .join('');
+}
+
+function toAppResponse(data, model) {
+  const text = geminiResponseText(data);
+  const usage = data?.usageMetadata || {};
+  const finish = data?.candidates?.[0]?.finishReason;
+  return {
+    id: `msg_${Date.now()}`,
+    type: 'message',
+    role: 'assistant',
+    model,
+    content: [{ type: 'text', text }],
+    stop_reason: finish === 'MAX_TOKENS' ? 'max_tokens' : 'end_turn',
+    stop_sequence: null,
+    usage: {
+      input_tokens: usage.promptTokenCount || 0,
+      output_tokens: usage.candidatesTokenCount || 0
+    }
+  };
+}
+
+const RETRYABLE = new Set([408, 429, 500, 502, 503, 504, 529]);
+const chatLimiter = rateLimit({ windowMs: 60_000, max: Number(process.env.CHAT_RATE_PER_MIN) || 40, name: 'chat' });
+
+app.post('/chat', chatLimiter, async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+    }
+
+    const body = { ...(req.body || {}) };
+    if (!Array.isArray(body.messages) || body.messages.length === 0) {
+      return res.status(400).json({ error: 'Missing messages array.' });
+    }
+
+    if (!body.raw) {
+      const coding = looksLikeCoding(body.messages);
+      body.system = enhanceSystem(body.system, coding);
+      const floor = coding ? 4096 : 1500;
+      body.max_tokens = Math.min(Math.max(Number(body.max_tokens) || 0, floor), 8192);
+    }
+    delete body.raw;
+
+    const model = process.env.GEMINI_CHAT_MODEL || 'gemini-2.5-flash';
+    const wantsStream = body.stream === true;
+
+    // Preserve the app's optional Server-Sent Events mode.
+    if (wantsStream) {
+      let result;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        result = await callGemini(body, model, 120000, true);
+        if (result.response.ok || !RETRYABLE.has(result.response.status) || attempt === 3) break;
+        await sleep(800 * attempt);
+      }
+      if (!result.response.ok) {
+        let errorData = {};
+        try { errorData = await result.response.json(); } catch (_) {}
+        return res.status(result.response.status).json({ error: errorData?.error?.message || 'Gemini chat request failed.' });
+      }
+
+      res.status(200);
+      res.set({
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      });
+      if (res.flushHeaders) res.flushHeaders();
+      let started = false;
+      let buffer = '';
+      const sendEvent = (event, payload) => res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      try {
+        for await (const chunk of result.response.body) {
+          buffer += chunk.toString('utf8');
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue;
+            const raw = line.slice(5).trim();
+            if (!raw || raw === '[DONE]') continue;
+            let piece;
+            try { piece = JSON.parse(raw); } catch (_) { continue; }
+            const delta = geminiResponseText(piece);
+            if (!delta) continue;
+            if (!started) {
+              started = true;
+              sendEvent('message_start', { type: 'message_start', message: { id: `msg_${Date.now()}`, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+              sendEvent('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+            }
+            sendEvent('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: delta } });
+          }
+        }
+        if (started) {
+          sendEvent('content_block_stop', { type: 'content_block_stop', index: 0 });
+          sendEvent('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } });
+        } else {
+          sendEvent('message_start', { type: 'message_start', message: toAppResponse({}, model) });
+        }
+        sendEvent('message_stop', { type: 'message_stop' });
+        res.end();
+      } catch (streamErr) {
+        sendEvent('error', { type: 'error', error: { message: streamErr.message || 'Stream interrupted.' } });
+        res.end();
+      }
+      return;
+    }
+
+    let result;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      result = await callGemini(body, model, 120000, false);
+      if (result.response.ok || !RETRYABLE.has(result.response.status) || attempt === 3) break;
+      await sleep(800 * attempt);
+    }
+    if (!result.response.ok) {
+      return res.status(result.response.status).json({
+        error: result.data?.error?.message || 'Gemini chat request failed.',
+        details: result.data
+      });
+    }
+    return res.json(toAppResponse(result.data, model));
+  } catch (err) {
+    const timedOut = err && err.name === 'AbortError';
+    console.error('Pieto chat error:', err.message);
+    res.status(timedOut ? 504 : err.status || 500).json({
+      error: timedOut ? 'The AI took too long to respond. Please try again.' : (err.message || 'Chat request failed.')
+    });
+  }
+});
+
 /* ------------------------------------------------------------------ *
  * File generation — PDF, Word, Excel, HTML, CSV, JSON, code files…
  *   POST /generate-file
@@ -223,6 +378,7 @@ app.post('/generate-file', fileLimiter, async (req, res) => {
       if (!process.env.GEMINI_API_KEY) {
         return res.status(500).json({ ok: false, error: 'GEMINI_API_KEY is not configured on the server.' });
       }
+
       const fileModel = process.env.GEMINI_CHAT_MODEL || 'gemini-2.5-flash';
       const fileRequest = {
         system: FILE_WRITER_SYSTEM,
@@ -235,7 +391,7 @@ app.post('/generate-file', fileLimiter, async (req, res) => {
 
       let result;
       for (let attempt = 1; attempt <= 3; attempt++) {
-        result = await callGemini(fileRequest, fileModel, 120000);
+        result = await callGemini(fileRequest, fileModel, 120000, false);
         if (result.response.ok || !RETRYABLE.has(result.response.status) || attempt === 3) break;
         await sleep(800 * attempt);
       }
@@ -243,6 +399,9 @@ app.post('/generate-file', fileLimiter, async (req, res) => {
         return res.status(502).json({ ok: false, error: result.data?.error?.message || 'Could not write the file content.' });
       }
       content = geminiResponseText(result.data).trim();
+      if (!content) {
+        return res.status(502).json({ ok: false, error: 'Gemini returned empty file content. Please try again.' });
+      }
     }
 
     const file = generateFile({ format, title, filename, content });
@@ -319,6 +478,7 @@ app.post('/vision', async (req, res) => {
       },
       60000
     );
+        );
 
     const data = await response.json();
 
@@ -339,11 +499,7 @@ app.post('/vision', async (req, res) => {
     res.status(500).json({ error: err.message || 'Vision request failed' });
   }
 });
-function geminiResponseText(data) {
-  return (data?.candidates?.[0]?.content?.parts || [])
-    .map(part => part.text || '')
-    .join('');
-}
+
 /* ------------------------------------------------------------------ *
  * Voice transcription (Gemini) — unchanged behaviour
  * ------------------------------------------------------------------ */
@@ -493,7 +649,7 @@ app.post('/image-generation', imageLimiter, async (req, res) => {
       } catch (err) {
         lastError = err.name === 'AbortError' ? 'Image generation timed out.' : 'Could not reach the image service.';
         lastStatus = err.name === 'AbortError' ? 504 : 502;
-        continue; // try next model
+        continue;
       }
 
       const contentType = response.headers.get('content-type') || '';
@@ -507,24 +663,23 @@ app.post('/image-generation', imageLimiter, async (req, res) => {
         return res.json({ ok: true, ...result });
       }
 
-      // Error body is JSON: { success:false, error:{ code, message } }
       let msg = '';
       try {
         const j = await response.json();
         msg = j?.error?.message || j?.message || (typeof j?.error === 'string' ? j.error : '');
-      } catch (_) { /* ignore */ }
+      } catch (_) {}
 
       lastStatus = response.status || 502;
       lastError = msg || `Image service error (${response.status}).`;
 
-      // Auth/balance problems won't be fixed by another model — stop early.
       if ([401, 402, 403].includes(response.status)) {
         console.error('Pollinations auth/billing error:', response.status, msg);
         break;
       }
-      if (response.status === 400) break; // bad prompt/params
+      if (response.status === 400) break;
     }
-        console.error('Pieto image generation failed:', lastStatus, lastError);
+
+    console.error('Pieto image generation failed:', lastStatus, lastError);
     const status = [401, 402, 403].includes(lastStatus) ? 502 : (lastStatus >= 400 ? lastStatus : 502);
     return res.status(status).json({ ok: false, error: lastError });
   } catch (err) {
@@ -543,8 +698,6 @@ app.get('/health', (req, res) => {
     service: 'Pieto server',
     version: '1.4.0',
     fileFormats: FORMATS,
-    geminiChatConfigured: Boolean(process.env.GEMINI_API_KEY),
-    chatModel: process.env.GEMINI_CHAT_MODEL || 'gemini-2.5-flash',
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     pollinationsConfigured: Boolean(process.env.POLLINATIONS_API_KEY),
     visionModel: process.env.GEMINI_VISION_MODEL || 'gemini-3.8-flash',
