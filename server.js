@@ -258,7 +258,7 @@ app.post('/chat', chatLimiter, async (req, res) => {
     }
     delete body.raw;
 
-    const model = process.env.GEMINI_CHAT_MODEL || 'gemini-2.5-flash';
+    const model = process.env.GEMINI_CHAT_MODEL || 'gemini-3.5-flash';
     const wantsStream = body.stream === true;
 
     // Preserve the app's optional Server-Sent Events mode.
@@ -379,7 +379,7 @@ app.post('/generate-file', fileLimiter, async (req, res) => {
         return res.status(500).json({ ok: false, error: 'GEMINI_API_KEY is not configured on the server.' });
       }
 
-      const fileModel = process.env.GEMINI_CHAT_MODEL || 'gemini-2.5-flash';
+      const fileModel = process.env.GEMINI_CHAT_MODEL || 'gemini-3.5-flash';
       const fileRequest = {
         system: FILE_WRITER_SYSTEM,
         max_tokens: 6000,
