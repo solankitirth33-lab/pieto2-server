@@ -478,7 +478,6 @@ app.post('/vision', async (req, res) => {
       },
       60000
     );
-        );
 
     const data = await response.json();
 
